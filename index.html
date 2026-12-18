@@ -403,7 +403,7 @@
 
   var S = { nodes: {}, roots: [], zoom: null, navOpen: {}, hideDone: false };
   var undoStack = [], saveTimer = null, wantFocus = null, flashOpen = null;
-  var sideOpen = false, slash = null, store = null, dirty = 0;
+  var sideOpen = false, slash = null, store = null, dirty = 0, batching = false;
   var app = document.getElementById('app');
 
   function uid() { return 'n' + Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-3); }
@@ -416,6 +416,7 @@
 
   /* ---------------- storage ---------------- */
   function snap() {
+    if (batching) return; /* eine sammelaktion ist ein einziger schritt zum zurücknehmen */
     undoStack.push(JSON.stringify({ nodes: S.nodes, roots: S.roots, zoom: S.zoom }));
     if (undoStack.length > 40) undoStack.shift();
   }
@@ -715,15 +716,27 @@
     return r.toString().length;
   }
   function atStart(el) { var s = window.getSelection(); return s.isCollapsed && caretOff(el) === 0; }
+  /* cursor setzen, auch wenn die zeile links enthält und damit aus mehreren teilen besteht */
+  function setCaret(el, off) {
+    var r = document.createRange();
+    var walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false);
+    var acc = 0, node, last = null, placed = false;
+    while ((node = walk.nextNode())) {
+      if (acc + node.length >= off) { r.setStart(node, Math.max(0, off - acc)); placed = true; break; }
+      acc += node.length; last = node;
+    }
+    if (!placed) {
+      if (last) r.setStart(last, last.length);
+      else r.setStart(el, 0);
+    }
+    r.collapse(true);
+    var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  }
   function focus(id, off) {
     var el = app.querySelector('.node[data-id="' + id + '"] > .row > .tx');
     if (!el) return;
     el.focus();
-    var tn = el.firstChild, r = document.createRange();
-    if (tn && tn.nodeType === 3) r.setStart(tn, Math.max(0, Math.min(off, tn.length)));
-    else r.setStart(el, 0);
-    r.collapse(true);
-    var s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    setCaret(el, off);
     var row = el.closest('.row'); if (row) row.scrollIntoView({ block: 'nearest' });
   }
   function rows() { return Array.prototype.slice.call(app.querySelectorAll('.sheet .tx')); }
@@ -744,27 +757,27 @@
     var arr = sibs(n);
     return addNode(text, n.parent, arr.indexOf(n.id) + 1, opts);
   }
-  function indent(id) {
+  function indent(id, silent) {
     var n = N(id), arr = sibs(n), i = arr.indexOf(id);
-    if (i <= 0) { toast('ganz oben \u2014 keine zeile darüber, unter die sie passen könnte'); return false; }
+    if (i <= 0) { if (!silent) toast('ganz oben \u2014 keine zeile darüber, unter die sie passen könnte'); return false; }
     var target = N(arr[i - 1]);
     snap(); detach(n);
     target.collapsed = false;
     target.children.push(id); n.parent = target.id;
     return true;
   }
-  function outdent(id) {
+  function outdent(id, silent) {
     var n = N(id);
-    if (!n.parent || n.parent === S.zoom) { toast('diese zeile ist schon ganz links'); return false; }
+    if (!n.parent || n.parent === S.zoom) { if (!silent) toast('diese zeile ist schon ganz links'); return false; }
     var p = N(n.parent), gp = p.parent, arr = gp ? N(gp).children : S.roots;
     snap(); detach(n);
     arr.splice(arr.indexOf(p.id) + 1, 0, id); n.parent = gp;
     return true;
   }
-  function moveNode(id, dir) {
+  function moveNode(id, dir, silent) {
     var n = N(id), arr = sibs(n), i = arr.indexOf(id), j = i + dir;
     if (j < 0 || j >= arr.length) {
-      toast(dir < 0
+      if (!silent) toast(dir < 0
         ? 'schon ganz oben auf dieser ebene \u2014 mit ' + G.out + ' kommt sie eine ebene höher'
         : 'schon ganz unten auf dieser ebene');
       return false;
@@ -772,6 +785,59 @@
     snap();
     arr.splice(i, 1); arr.splice(j, 0, id);
     return true;
+  }
+
+  /* ---- dieselben aktionen für eine ganze auswahl ---- */
+  function pickedTop() {
+    var order = rows().map(idOf);
+    return topMost(pick.ids.slice()).sort(function (a, b) { return order.indexOf(a) - order.indexOf(b); });
+  }
+  function batch(fn) {
+    snap(); batching = true;
+    try { fn(); } finally { batching = false; }
+  }
+  function indentPick() {
+    var ids = pickedTop(); if (!ids.length) return;
+    var first = N(ids[0]);
+    if (sibs(first).indexOf(first.id) <= 0) {
+      toast('über der ersten ausgewählten zeile steht nichts, worunter sie passen würde');
+      return;
+    }
+    batch(function () { ids.forEach(function (id) { indent(id, true); }); });
+    render(); scheduleSave();
+    toast(ids.length + ' zeilen eingerückt');
+  }
+  function outdentPick() {
+    var ids = pickedTop(); if (!ids.length) return;
+    var can = ids.filter(function (id) { var p = N(id).parent; return p && p !== S.zoom; });
+    if (!can.length) { toast('die auswahl ist schon ganz links'); return; }
+    batch(function () { can.slice().reverse().forEach(function (id) { outdent(id, true); }); });
+    render(); scheduleSave();
+    toast(can.length + ' zeilen ausgerückt');
+  }
+  function movePick(dir) {
+    var ids = pickedTop(); if (!ids.length) return;
+    var seq = dir < 0 ? ids : ids.slice().reverse();
+    var edge = N(seq[0]), arr = sibs(edge), at = arr.indexOf(edge.id);
+    if (dir < 0 ? at <= 0 : at >= arr.length - 1) {
+      toast(dir < 0 ? 'die auswahl ist schon ganz oben' : 'die auswahl ist schon ganz unten');
+      return;
+    }
+    batch(function () { seq.forEach(function (id) { moveNode(id, dir, true); }); });
+    render(); scheduleSave();
+  }
+  function todoPick() {
+    var ids = pick.ids.slice(); if (!ids.length) return;
+    var makeTodo = ids.some(function (id) { return !N(id).todo; });
+    batch(function () {
+      ids.forEach(function (id) {
+        var n = N(id);
+        n.todo = makeTodo;
+        if (!makeTodo) { n.done = false; delete n.doneAt; }
+      });
+    });
+    render(); scheduleSave();
+    toast(ids.length + (makeTodo ? ' zeilen sind jetzt to-dos' : ' zeilen sind wieder stichpunkte'));
   }
   function setFold(n, shut) {
     if (!n.children.length) { toast('unter dieser zeile steht nichts \u2014 rück erst eine zeile darunter ein'); return; }
@@ -1444,6 +1510,17 @@
     });
 
     sheet.addEventListener('mousedown', function (e) {
+      /* links: hier entscheiden, bevor der browser den cursor setzt und das
+         focusin die verlinkung durch reinen text ersetzt */
+      var ln = e.target.closest('.lnk');
+      if (ln) {
+        var editingThis = document.activeElement === ln.closest('.tx');
+        if (!editingThis || e.metaKey || e.ctrlKey) {
+          e.preventDefault();
+          window.open(ln.dataset.u, '_blank', 'noopener');
+          return;
+        }
+      }
       var el = e.target.closest('.tx');
       if (!el) return;
       if (e.shiftKey) {
@@ -1569,15 +1646,7 @@
       if (suppressClick) { suppressClick = false; return; }
       var im = e.target.closest('[data-img]');
       if (im) { window.open(im.dataset.img, '_blank', 'noopener'); return; }
-      var ln = e.target.closest('.lnk');
-      if (ln) {
-        var editing = document.activeElement && document.activeElement.closest && document.activeElement.closest('.tx') === ln.closest('.tx');
-        if (!editing || e.metaKey || e.ctrlKey) {
-          e.preventDefault();
-          window.open(ln.dataset.u, '_blank', 'noopener');
-          return;
-        }
-      }
+      if (e.target.closest('.lnk')) return; /* wird schon beim drücken behandelt */
       if (e.target.closest('[data-empty]')) {
         snap();
         var nid = addNode('', S.zoom, 0);
@@ -1648,8 +1717,16 @@
       if (act === 'menu') { toggleMenu(); return; }
       if (act === 'undo') { undo(); return; }
       if (act === 'foldall') { foldAll(); return; }
+      if (pick.ids.length) {
+        if (act === 'in') indentPick();
+        if (act === 'out') outdentPick();
+        if (act === 'up') movePick(-1);
+        if (act === 'down') movePick(1);
+        if (act === 'todo') todoPick();
+        return;
+      }
       var el = focusedRow();
-      if (!el) { toast('tipp erst in eine zeile'); return; }
+      if (!el) { toast('tipp erst in eine zeile oder wähl mehrere aus'); return; }
       var id = idOf(el), n = N(id), off = caretOff(el);
       if (act === 'in') { if (indent(id)) { render(); focus(id, off); scheduleSave(); } }
       if (act === 'out') { if (outdent(id)) { render(); focus(id, off); scheduleSave(); } }
@@ -1687,6 +1764,11 @@
       if (pick.ids.length) {
         if (e.key === 'Escape') { e.preventDefault(); clearPick(); return; }
         if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); deletePick(true); return; }
+        if (e.key === 'Tab') { e.preventDefault(); if (e.shiftKey) outdentPick(); else indentPick(); return; }
+        if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          e.preventDefault(); movePick(e.key === 'ArrowUp' ? -1 : 1); return;
+        }
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); todoPick(); return; }
         if (e.shiftKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
           e.preventDefault(); extendPick(e.key === 'ArrowUp' ? -1 : 1); return;
         }
